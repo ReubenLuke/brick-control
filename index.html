@@ -1,0 +1,423 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport"
+      content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101319">
+<title>Brick Control v0.1</title>
+
+<style>
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    background: #101319;
+    color: #ffffff;
+    font-family: Arial, sans-serif;
+    margin: 0;
+    padding: 20px;
+  }
+
+  main {
+    max-width: 500px;
+    margin: auto;
+  }
+
+  h1 {
+    color: #facc15;
+    margin-bottom: 4px;
+    letter-spacing: 2px;
+  }
+
+  .subtitle {
+    color: #9ca3af;
+    margin-top: 0;
+  }
+
+  .panel {
+    background: #202630;
+    padding: 16px;
+    border-radius: 12px;
+    margin: 16px 0;
+  }
+
+  .label {
+    color: #9ca3af;
+    font-size: 12px;
+    letter-spacing: 1px;
+  }
+
+  button {
+    width: 100%;
+    padding: 16px;
+    margin: 6px 0;
+    border: none;
+    border-radius: 10px;
+    font-size: 15px;
+    font-weight: bold;
+    cursor: pointer;
+  }
+
+  .primary {
+    background: #facc15;
+    color: #111111;
+  }
+
+  .secondary {
+    background: #343b46;
+    color: white;
+  }
+
+  button:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .info {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 0;
+    border-bottom: 1px solid #343b46;
+    overflow-wrap: anywhere;
+  }
+
+  .info:last-child {
+    border-bottom: none;
+  }
+
+  #status {
+    color: #facc15;
+    font-weight: bold;
+  }
+
+  #log {
+    background: #080b10;
+    color: #86efac;
+    font-family: monospace;
+    font-size: 12px;
+    line-height: 1.6;
+    padding: 14px;
+    border-radius: 10px;
+    height: 250px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .button-row {
+    display: flex;
+    gap: 10px;
+  }
+
+  footer {
+    color: #777f8c;
+    text-align: center;
+    font-size: 11px;
+    margin-top: 24px;
+  }
+</style>
+</head>
+
+<body>
+<main>
+
+  <h1>BRICK CONTROL</h1>
+  <p class="subtitle">
+    v0.1 — Bluetooth diagnostics
+  </p>
+
+  <div class="panel">
+    <div class="label">CONNECTION STATUS</div>
+    <p id="status">Disconnected</p>
+  </div>
+
+  <button class="primary" id="connect">
+    CONNECT LEGO HUB
+  </button>
+
+  <button class="secondary"
+          id="disconnect" disabled>
+    Disconnect
+  </button>
+
+  <div class="panel">
+    <div class="label">HUB INFORMATION</div>
+
+    <div class="info">
+      <span>Device</span>
+      <span id="device">—</span>
+    </div>
+
+    <div class="info">
+      <span>Service</span>
+      <span id="service">—</span>
+    </div>
+
+    <div class="info">
+      <span>Notifications</span>
+      <span id="notifications">—</span>
+    </div>
+
+    <div class="info">
+      <span>Detected ports</span>
+      <span id="ports">—</span>
+    </div>
+  </div>
+
+  <div class="label">COMMUNICATION LOG</div>
+  <pre id="log"></pre>
+
+  <div class="button-row">
+    <button class="secondary" id="copy">
+      Copy log
+    </button>
+    <button class="secondary" id="clear">
+      Clear log
+    </button>
+  </div>
+
+  <footer>
+    BRICK CONTROL — DEVELOPMENT BUILD
+  </footer>
+
+</main>
+
+<script>
+const SERVICE_UUID =
+  "00001623-1212-efde-1623-785feabcd123";
+
+const CHARACTERISTIC_UUID =
+  "00001624-1212-efde-1623-785feabcd123";
+
+let device = null;
+let characteristic = null;
+let detectedPorts = new Map();
+
+const el = id => document.getElementById(id);
+
+function log(message) {
+  const time = new Date().toLocaleTimeString();
+  el("log").textContent +=
+    `[${time}] ${message}\n`;
+
+  el("log").scrollTop =
+    el("log").scrollHeight;
+}
+
+function setStatus(message, colour) {
+  el("status").textContent = message;
+  el("status").style.color = colour;
+}
+
+function resetConnection() {
+  characteristic = null;
+
+  setStatus("Disconnected", "#facc15");
+
+  el("connect").disabled =
+    !navigator.bluetooth;
+
+  el("disconnect").disabled = true;
+  el("notifications").textContent = "Inactive";
+  el("service").textContent = "—";
+}
+
+function onDisconnected(event) {
+  if (event.target !== device) return;
+
+  log("[BLE] Hub disconnected");
+  resetConnection();
+}
+
+function receiveData(event) {
+  const value = event.target.value;
+
+  const bytes = new Uint8Array(
+    value.buffer,
+    value.byteOffset,
+    value.byteLength
+  );
+
+  const hex = Array.from(bytes)
+    .map(b => b.toString(16)
+    .padStart(2, "0").toUpperCase())
+    .join(" ");
+
+  log("[RX] " + hex);
+
+  // Parse standard LEGO attached-I/O messages.
+  // Other message formats remain in the raw log.
+  if (bytes.length < 5 ||
+      bytes[0] !== bytes.length ||
+      bytes[2] !== 0x04) return;
+
+  const port = bytes[3];
+  const eventType = bytes[4];
+
+  if (eventType === 0x00) {
+    detectedPorts.delete(port);
+    log("[PORT] Detached: " + port);
+  }
+
+  if (eventType === 0x01 &&
+      bytes.length >= 7) {
+
+    const type = bytes[5] |
+                 (bytes[6] << 8);
+
+    detectedPorts.set(port, type);
+
+    log("[PORT] Port " + port +
+        ", device type 0x" +
+        type.toString(16).toUpperCase());
+  }
+
+  el("ports").textContent =
+    detectedPorts.size
+      ? Array.from(detectedPorts.keys())
+          .join(", ")
+      : "None reported";
+}
+
+async function connectHub() {
+  el("connect").disabled = true;
+
+  try {
+    if (!navigator.bluetooth) {
+      throw new Error(
+        "Web Bluetooth is unavailable. Use Chrome over HTTPS."
+      );
+    }
+
+    setStatus("Searching...", "#facc15");
+    log("[BLE] Opening device selector");
+
+    if (device) {
+      device.removeEventListener(
+        "gattserverdisconnected",
+        onDisconnected
+      );
+    }
+
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [SERVICE_UUID]
+    });
+
+    detectedPorts.clear();
+    el("ports").textContent = "Waiting";
+    el("device").textContent =
+      device.name || "Unnamed device";
+
+    log("[BLE] Selected: " +
+        (device.name || "Unnamed device"));
+
+    device.addEventListener(
+      "gattserverdisconnected",
+      onDisconnected
+    );
+
+    setStatus("Connecting...", "#facc15");
+
+    const server = await device.gatt.connect();
+
+    log("[BLE] GATT connection established");
+
+    const service =
+      await server.getPrimaryService(
+        SERVICE_UUID
+      );
+
+    el("service").textContent = "Found";
+    log("[BLE] LEGO service found");
+
+    characteristic =
+      await service.getCharacteristic(
+        CHARACTERISTIC_UUID
+      );
+
+    log("[BLE] LEGO characteristic found");
+
+    characteristic.addEventListener(
+      "characteristicvaluechanged",
+      receiveData
+    );
+
+    await characteristic.startNotifications();
+
+    if (!device.gatt.connected) {
+      throw new Error("Connection lost");
+    }
+
+    el("notifications").textContent = "Active";
+
+    log("[BLE] Notifications enabled");
+    log("[SYSTEM] Listening for hub data");
+
+    setStatus("Connected", "#4ade80");
+
+    el("disconnect").disabled = false;
+
+  } catch (error) {
+    log("[ERROR] " + error.message);
+
+    if (device?.gatt?.connected) {
+      device.gatt.disconnect();
+    }
+
+    resetConnection();
+  }
+}
+
+function disconnectHub() {
+  if (device?.gatt?.connected) {
+    device.gatt.disconnect();
+  }
+
+  resetConnection();
+}
+
+el("connect").addEventListener(
+  "click", connectHub
+);
+
+el("disconnect").addEventListener(
+  "click", disconnectHub
+);
+
+el("clear").addEventListener(
+  "click", () => {
+    el("log").textContent = "";
+  }
+);
+
+el("copy").addEventListener(
+  "click", async () => {
+    try {
+      await navigator.clipboard.writeText(
+        el("log").textContent
+      );
+      alert("Log copied");
+    } catch (error) {
+      alert("Unable to copy the log");
+    }
+  }
+);
+
+log("[SYSTEM] Brick Control v0.1");
+
+if (navigator.bluetooth) {
+  log("[BLE] Web Bluetooth available");
+  log("[SYSTEM] Waiting for connection");
+} else {
+  log("[ERROR] Web Bluetooth unavailable");
+  el("connect").disabled = true;
+}
+</script>
+
+</body>
+</html>
