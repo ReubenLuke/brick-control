@@ -419,5 +419,403 @@ if (navigator.bluetooth) {
 }
 </script>
 
+<style>
+.motor-card {
+  background: #202630;
+  padding: 16px;
+  border-radius: 12px;
+  margin: 12px 0;
+}
+.motor-card h3 {
+  margin: 0 0 6px;
+}
+.motor-buttons {
+  display: flex;
+  gap: 8px;
+}
+.motor-buttons button {
+  flex: 1;
+  padding: 14px 5px;
+  font-size: 13px;
+  touch-action: none;
+}
+input[type="range"] {
+  width: 100%;
+  accent-color: #facc15;
+}
+.danger {
+  background: #bd3038;
+  color: white;
+}
+</style>
+
+<script>
+// BRICK CONTROL v0.2
+// Independent motor test controller
+
+const motorPorts = [0x32, 0x33, 0x34];
+const motorTypes = [0x56, 0x56, 0x57];
+
+let safetyLocked = true;
+let running = false;
+let generation = 0;
+let writeQueue = Promise.resolve();
+
+document.title = "Brick Control v0.2";
+
+document.querySelector(".subtitle").textContent =
+  "v0.2 — Independent motor control";
+
+const controls = document.createElement("section");
+
+controls.innerHTML = `
+  <div class="motor-card">
+    <div class="label">MOTOR TEST POWER</div>
+    <h2 id="powerValue">15%</h2>
+    <input id="testPower" type="range"
+      min="5" max="25" step="5" value="15">
+    <p>Short test pulses only.</p>
+    <button class="secondary" id="arm">
+      Enable motor controls
+    </button>
+    <p id="motorStatus">Safety locked</p>
+  </div>
+
+  <div id="motorCards"></div>
+
+  <div class="motor-card">
+    <h3>Lighting</h3>
+    <div class="motor-buttons">
+      <button class="secondary" id="lightsOff">
+        Off
+      </button>
+      <button class="secondary" id="lightsOn">
+        On
+      </button>
+    </div>
+  </div>
+
+  <button class="danger" id="emergency">
+    EMERGENCY STOP
+  </button>
+`;
+
+el("disconnect").after(controls);
+
+const names = [
+  "Drive motor A",
+  "Drive motor B",
+  "Steering motor C"
+];
+
+motorPorts.forEach((port, index) => {
+  const card = document.createElement("div");
+  card.className = "motor-card";
+
+  card.innerHTML = `
+    <h3>${names[index]}</h3>
+    <div class="label">
+      PORT ${port}
+    </div>
+    <div class="motor-buttons">
+      <button class="secondary motor-run"
+        data-port="${port}" data-dir="-1">
+        Reverse
+      </button>
+      <button class="secondary motor-stop"
+        data-port="${port}">
+        Stop
+      </button>
+      <button class="secondary motor-run"
+        data-port="${port}" data-dir="1">
+        Forward
+      </button>
+    </div>
+  `;
+
+  el("motorCards").appendChild(card);
+});
+
+function hubReady() {
+  return Boolean(
+    characteristic && device?.gatt?.connected
+  );
+}
+
+function motorConfirmed(port) {
+  const index = motorPorts.indexOf(port);
+
+  return index >= 0 &&
+    detectedPorts.get(port) === motorTypes[index];
+}
+
+function updateMotorUI() {
+  document.querySelectorAll(".motor-run")
+    .forEach(button => {
+      button.disabled =
+        !hubReady() ||
+        safetyLocked ||
+        running ||
+        !motorConfirmed(Number(button.dataset.port));
+    });
+
+  document.querySelectorAll(".motor-stop")
+    .forEach(button => {
+      button.disabled = !hubReady();
+    });
+
+  el("arm").disabled =
+    !hubReady() ||
+    !safetyLocked ||
+    running ||
+    !motorPorts.every(motorConfirmed);
+
+  const lightReady =
+    hubReady() &&
+    detectedPorts.get(0x35) === 0x58;
+
+  el("lightsOn").disabled = !lightReady;
+  el("lightsOff").disabled = !lightReady;
+
+  el("motorStatus").textContent =
+    !hubReady() ? "Hub disconnected" :
+    safetyLocked ? "Safety locked" :
+    running ? "Motor test running" :
+    "Ready — short pulse mode";
+}
+
+function transmit(bytes, guard = () => true) {
+  const target = characteristic;
+
+  const operation = writeQueue.then(async () => {
+    if (!guard()) return false;
+
+    if (!hubReady() || target !== characteristic) {
+      throw new Error("Hub disconnected");
+    }
+
+    const data = Uint8Array.from(bytes);
+
+    if (target.properties.write) {
+      await target.writeValueWithResponse(data);
+    } else if (target.properties.writeWithoutResponse) {
+      await target.writeValueWithoutResponse(data);
+    } else {
+      throw new Error("Characteristic is not writable");
+    }
+
+    log("[TX] " + Array.from(data)
+      .map(b => b.toString(16)
+        .padStart(2, "0").toUpperCase())
+      .join(" "));
+
+    return true;
+  });
+
+  writeQueue = operation.catch(() => {});
+  return operation;
+}
+
+function motorPower(port, power, guard) {
+  if (!motorConfirmed(port)) {
+    return Promise.reject(
+      new Error("Unconfirmed motor port")
+    );
+  }
+
+  return transmit([
+    0x08, 0x00, 0x81, port,
+    0x11, 0x51, 0x00, power & 0xFF
+  ], guard);
+}
+
+async function stopAll() {
+  generation++;
+  safetyLocked = true;
+  running = false;
+
+  updateMotorUI();
+
+  if (!hubReady()) return;
+
+  const target = characteristic;
+
+  for (const port of motorPorts) {
+    if (target !== characteristic) break;
+    if (!motorConfirmed(port)) continue;
+
+    try {
+      await motorPower(port, 0,
+        () => target === characteristic);
+    } catch (error) {
+      log("[STOP ERROR] " + error.message);
+    }
+  }
+
+  log("[SAFETY] Stop commands attempted");
+}
+
+async function pulseMotor(port, direction) {
+  if (!hubReady() || safetyLocked ||
+      running || !motorConfirmed(port)) return;
+
+  const token = ++generation;
+  const target = characteristic;
+
+  const requested = Number(el("testPower").value);
+  const limit = port === 0x34 ? 15 : 25;
+  const power = Math.min(requested, limit);
+
+  const duration = port === 0x34 ? 150 : 300;
+
+  running = true;
+  updateMotorUI();
+
+  const valid = () =>
+    token === generation &&
+    !safetyLocked &&
+    target === characteristic &&
+    !document.hidden;
+
+  let timer;
+
+  try {
+    // Schedule stop before transmitting power.
+    timer = setTimeout(async () => {
+      if (token !== generation) return;
+
+      try {
+        await motorPower(port, 0,
+          () => token === generation &&
+                target === characteristic);
+      } catch (error) {
+        log("[ERROR] Stop failed: " + error.message);
+        await stopAll();
+      } finally {
+        if (token === generation) {
+          running = false;
+          updateMotorUI();
+        }
+      }
+    }, duration);
+
+    await motorPower(port, direction * power, valid);
+
+  } catch (error) {
+    clearTimeout(timer);
+    log("[ERROR] " + error.message);
+    await stopAll();
+  }
+}
+
+el("testPower").addEventListener("input", () => {
+  el("powerValue").textContent =
+    el("testPower").value + "%";
+});
+
+el("arm").addEventListener("click", async () => {
+  if (!hubReady() || !motorPorts.every(motorConfirmed)) {
+    return;
+  }
+
+  el("arm").disabled = true;
+
+  try {
+    for (const port of motorPorts) {
+      await motorPower(port, 0);
+    }
+
+    if (!hubReady() || document.hidden) return;
+
+    safetyLocked = false;
+    log("[SAFETY] Motor controls enabled");
+
+  } catch (error) {
+    log("[ERROR] " + error.message);
+    safetyLocked = true;
+  }
+
+  updateMotorUI();
+});
+
+document.querySelectorAll(".motor-run")
+  .forEach(button => {
+    button.addEventListener("click", () => {
+      pulseMotor(
+        Number(button.dataset.port),
+        Number(button.dataset.dir)
+      );
+    });
+  });
+
+document.querySelectorAll(".motor-stop")
+  .forEach(button => {
+    button.addEventListener("click", stopAll);
+  });
+
+el("emergency").addEventListener("click", stopAll);
+
+async function setLights(brightness) {
+  if (!hubReady() ||
+      detectedPorts.get(0x35) !== 0x58) return;
+
+  try {
+    await transmit([
+      0x09, 0x00, 0x81, 0x35,
+      0x11, 0x51, 0x00, 0x36, brightness
+    ]);
+  } catch (error) {
+    log("[LIGHT ERROR] " + error.message);
+  }
+}
+
+el("lightsOn").addEventListener(
+  "click", () => setLights(50)
+);
+
+el("lightsOff").addEventListener(
+  "click", () => setLights(0)
+);
+
+// Stop before an intentional disconnect.
+el("disconnect").removeEventListener(
+  "click", disconnectHub
+);
+
+el("disconnect").addEventListener(
+  "click", async () => {
+    await stopAll();
+    disconnectHub();
+  }
+);
+
+// Best-effort stopping when leaving the page.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopAll();
+});
+
+window.addEventListener("blur", () => {
+  if (hubReady()) stopAll();
+});
+
+window.addEventListener("pagehide", stopAll);
+
+// Refresh controls and lock on connection loss.
+setInterval(() => {
+  if (!hubReady()) {
+    safetyLocked = true;
+    running = false;
+    generation++;
+  }
+
+  updateMotorUI();
+}, 200);
+
+updateMotorUI();
+
+log("[SYSTEM] Brick Control v0.2 loaded");
+log("[SAFETY] Short pulse mode enabled");
+</script>
+
 </body>
 </html>
