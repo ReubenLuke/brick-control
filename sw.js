@@ -1,0 +1,5 @@
+const CACHE='brick-control-v1-offline';
+const FILES=['./index.html','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
+self.addEventListener('install',e=>e.waitUntil((async()=>{const c=await caches.open(CACHE);await c.addAll(FILES.map(f=>new Request(new URL(f,self.registration.scope),{cache:'reload'})));await self.skipWaiting()})()));
+self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch',e=>{if(e.request.method!=='GET'||new URL(e.request.url).origin!==self.location.origin)return;const u=new URL(e.request.url);const root=new URL(self.registration.scope);if(e.request.mode==='navigate'&&(u.pathname===root.pathname||u.pathname===root.pathname+'index.html')){e.respondWith((async()=>{try{return await fetch(e.request)}catch{return (await caches.open(CACHE)).match(new URL('./index.html',root))}})());return}if(FILES.some(f=>new URL(f,root).pathname===u.pathname))e.respondWith((async()=>{const c=await caches.open(CACHE);return await c.match(e.request,{ignoreSearch:true})||fetch(e.request)})())});
